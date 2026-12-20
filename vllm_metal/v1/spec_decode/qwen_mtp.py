@@ -212,15 +212,42 @@ class QwenMTPProposer:
             )
         dtype = self._runner.kv_cache_dtype
         assert dtype is not None
-        runtime = SDPAPagedAttentionRuntime(
-            block_size=self._runner.cache_config.block_size, dtype=dtype
-        )
-        runtime.initialize_from_config(
-            storage.config, self._layer_names, storage=storage
-        )
-        runtime.patch_model(self._drafter)
+        policy = getattr(self._runner, "_cache_policy", None)
+        qsa_indexer = policy.paged_qsa_indexer if policy is not None else None
+        if qsa_indexer is not None:
+            # Qwen4 past the dense bound: the MTP pages carry QSA index rows
+            # after the K/V rows. Run the MTP attention as the target's QSA
+            # layers do (the sparse attention it was trained with); the dense
+            # SDPA kernels address translated sub-blocks as if pages were
+            # contiguous, which these are not.
+            from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+            from vllm_metal.attention.caches.qsa_cache import QSAIndexerCache
+            from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
+
+            kv_cache = MetalPagedKVCache.from_upstream(
+                storage, self._layer_names, dtype=dtype
+            )
+            index_cache = QSAIndexerCache.from_upstream(storage, self._layer_names)
+            for i, layer in enumerate(self._drafter.layers):
+                layer.self_attn = QSAPagedAttentionWrapper(
+                    layer.self_attn,
+                    i,
+                    kv_cache,
+                    index_cache,
+                    qsa_indexer,
+                    num_qsa_layers=len(self._drafter.layers),
+                )
+            self._block_size = storage.specs[self._layer_names[0]].block_size
+        else:
+            runtime = SDPAPagedAttentionRuntime(
+                block_size=self._runner.cache_config.block_size, dtype=dtype
+            )
+            runtime.initialize_from_config(
+                storage.config, self._layer_names, storage=storage
+            )
+            runtime.patch_model(self._drafter)
+            self._block_size = runtime.kv_group_block_sizes()[0]
         self._block_ids_index = runner_groups.index(group_index[0])
-        self._block_size = runtime.kv_group_block_sizes()[0]
         self._max_model_len = max_model_len
         self._storage = storage
         logger.info(
