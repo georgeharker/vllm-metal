@@ -472,6 +472,9 @@ _NATIVE_MM_RULES: dict[
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
+    # Set by a drafter that reads Qwen4's pre-mixer hyper-connection state.
+    capture_pre_mixer_hidden: bool = False
+
     def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
         self._hub = hub
 
@@ -898,12 +901,19 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 hidden_states=None,
             )
 
+        sink: list[mx.array] | None = (
+            [] if collect_hidden_states and self.capture_pre_mixer_hidden else None
+        )
         hidden_states = self._forward_target_hidden_states(
             model,
             input_ids,
             cache=cache,
+            hidden_sink=sink,
         )
-        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
+        # Qwen4 MTP drafts from the final hyper-connection state before the
+        # 4-stream mixer; logits still come from the mixed output.
+        drafter_states = sink[0] if sink else hidden_states
+        flat_hidden_states = self._flatten_target_hidden_states(drafter_states)
         # The hidden states stay row-major over ALL input rows, so the drafter's
         # `target_hidden_row` keeps indexing the packed layout.
         return TargetModelForwardOutput(
@@ -998,6 +1008,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         input_ids: mx.array,
         *,
         cache: Any | None,
+        hidden_sink: list[mx.array] | None = None,
     ) -> mx.array:
         backbone = self._target_backbone(model)
         if backbone is None:
@@ -1011,6 +1022,10 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             make_cache = getattr(self.text_model(model), "make_cache", None)
             if make_cache is not None:
                 cache = make_cache()
+        if hidden_sink is not None:
+            return backbone(
+                input_ids, cache=cache, capture_layer_ids=[], hidden_sink=hidden_sink
+            )
         return backbone(input_ids, cache=cache)
 
     def _compute_target_logits(self, model: Any, hidden_states: mx.array) -> mx.array:

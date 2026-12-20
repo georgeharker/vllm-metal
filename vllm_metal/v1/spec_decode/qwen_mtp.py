@@ -58,6 +58,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
+QWEN4_MTP_DRAFT_MODEL_TYPE = "qwen4_exp_mtp"
+QWEN_MTP_DRAFT_MODEL_TYPES = (QWEN_MTP_DRAFT_MODEL_TYPE, QWEN4_MTP_DRAFT_MODEL_TYPE)
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
@@ -68,7 +70,7 @@ def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
     if draft_model_config is None:
         return False
     model_type = getattr(draft_model_config.hf_config, "model_type", None)
-    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE
+    return model_type in QWEN_MTP_DRAFT_MODEL_TYPES
 
 
 class QwenMTPProposer:
@@ -85,6 +87,11 @@ class QwenMTPProposer:
         self._drafter = drafter
         self._runner = runner
         self._controller = controller
+        # Qwen4's head reads the target's pre-mixer hyper-connection state and
+        # returns (head_hidden, hc_hidden); Qwen3.5's returns one hidden.
+        self._hyper_connections = int(
+            getattr(getattr(drafter, "args", None), "hc_count", 0) or 0
+        )
         text_config = drafter.config.text_config
         self._num_kv_heads = int(text_config.num_key_value_heads)
         self._head_dim = int(text_config.head_dim)
@@ -131,6 +138,8 @@ class QwenMTPProposer:
         drafter, kind = load_drafter(str(path), kind="mtp")
         validate_drafter_compatibility(runner.model, drafter, kind)
         drafter.bind(runner.model)
+        if int(getattr(getattr(drafter, "args", None), "hc_count", 0) or 0):
+            runner._model_adapter.capture_pre_mixer_hidden = True
         logger.info(
             "Qwen MTP drafter loaded from %s (%d layer(s))",
             draft.model,
@@ -202,9 +211,13 @@ class QwenMTPProposer:
         # and the scheduler-owned KV is budgeted through kv_specs().
         embed = self._embed(tokens)
         num_rows, hidden_size = embed.shape[1], embed.shape[2]
-        hidden = mx.zeros((1, num_rows, hidden_size), dtype=embed.dtype)
+        width = hidden_size * max(1, self._hyper_connections)
+        hidden = mx.zeros((1, num_rows, width), dtype=embed.dtype)
         positions = mx.arange(num_rows, dtype=mx.int32)[None]
-        mx.eval(self._drafter._forward_hidden(embed, hidden, None, positions))
+        if self._hyper_connections:
+            mx.eval(self._drafter._forward_hidden(embed, hidden, tokens, None))
+        else:
+            mx.eval(self._drafter._forward_hidden(embed, hidden, None, positions))
         rows = mx.zeros(
             (runner.scheduler_config.max_num_seqs, hidden_size), dtype=embed.dtype
         )
@@ -285,14 +298,14 @@ class QwenMTPProposer:
 
         if not tokens:
             return None
-        ingested = self._forward(
+        ingested_head, ingested_next = self._forward(
             tokens,
             mx.take(hidden, mx.array(rows, dtype=mx.int32), axis=0),
             decode_specs,
             prefill_specs,
         )
 
-        drafts = self._draft(ingested, seeds, ctx)
+        drafts = self._draft(ingested_head, ingested_next, seeds, ctx)
         # Materialize the MTP entries written into the shared pages.
         buffers = self._storage.buffers
         if not drafts:
@@ -309,7 +322,9 @@ class QwenMTPProposer:
 
     def _embed(self, tokens: mx.array) -> mx.array:
         drafter = self._drafter
-        return drafter._input_embed(tokens) * drafter._input_embed_scale
+        return drafter._input_embed(tokens) * getattr(
+            drafter, "_input_embed_scale", 1.0
+        )
 
     def _greedy(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._drafter._lm_head_fn(hidden), axis=-1).astype(mx.int32)
@@ -320,11 +335,13 @@ class QwenMTPProposer:
         hidden: mx.array,
         decode_specs: list[tuple[list[int], int, int]],
         prefill_specs: list[tuple[list[int], int, int]],
-    ) -> mx.array:
+    ) -> tuple[mx.array, mx.array]:
         """Run the MTP layer over packed rows, writing their paged entries.
 
         Rows are packed as ``prepare_unified`` lays them out: decode spans
-        first, then prefill chunks. Returns the post-norm outputs ``[N, H]``.
+        first, then prefill chunks. Returns ``(head_hidden, next_hidden)``:
+        the rows the LM head reads, and the rows the next draft step feeds
+        back (the same array for Qwen3.5; Qwen4's pre-mixer streams).
         """
         ids = (
             tokens if isinstance(tokens, mx.array) else mx.array(tokens, mx.int32)
@@ -336,16 +353,22 @@ class QwenMTPProposer:
             merge_verify_windows=self._runner.merge_verify_windows,
         )
         try:
-            out = self._drafter._forward_hidden(
-                self._embed(ids), hidden[None], self._offset_caches, None
-            )
+            if self._hyper_connections:
+                head, streams = self._drafter._forward_hidden(
+                    self._embed(ids), hidden[None], ids, self._offset_caches
+                )
+            else:
+                head = streams = self._drafter._forward_hidden(
+                    self._embed(ids), hidden[None], self._offset_caches, None
+                )
         finally:
             clear_context()
-        return out[0]
+        return head[0], streams[0]
 
     def _draft(
         self,
         ingested: mx.array,
+        ingested_next: mx.array,
         seeds: dict[str, tuple[int, int, list[int]]],
         ctx: ProposeContext,
     ) -> dict[str, mx.array]:
@@ -375,11 +398,10 @@ class QwenMTPProposer:
         # Step 1 projects every seed row through the LM head at once; steps
         # 2..k run the MTP layer and the head batched over requests still
         # drafting.
-        hidden = mx.take(
-            ingested, mx.array([row for _, row, _, _, _ in plans], mx.int32), axis=0
-        )
+        seed_rows = mx.array([row for _, row, _, _, _ in plans], mx.int32)
+        hidden = mx.take(ingested_next, seed_rows, axis=0)
         active = list(range(len(plans)))
-        step_tokens = self._greedy(hidden)
+        step_tokens = self._greedy(mx.take(ingested, seed_rows, axis=0))
         # (plan indices, their tokens) per draft step.
         columns: list[tuple[list[int], mx.array]] = [(active, step_tokens)]
         for step in range(1, max(k for *_, k in plans)):
@@ -393,13 +415,13 @@ class QwenMTPProposer:
                 active = [active[j] for j in keep]
             # Let the GPU run this step while the next one's metadata is built.
             mx.async_eval(step_tokens)
-            hidden = self._forward(
+            head, hidden = self._forward(
                 step_tokens,
                 hidden,
                 [(plans[i][3], plans[i][2] + step, 1) for i in active],
                 [],
             )
-            step_tokens = self._greedy(hidden)
+            step_tokens = self._greedy(head)
             columns.append((active, step_tokens))
 
         drafts: dict[str, list[mx.array]] = {plan[0]: [] for plan in plans}
