@@ -402,6 +402,9 @@ class MetalModelRunner:
     Implements the vLLM model runner interface for Apple Silicon.
     """
 
+    # Drafter-owned scheduler KV groups (see __init__); class default for stubs.
+    _drafter_scheduler_group_indices: tuple[int, ...] = ()
+
     # Class-level defaults so stub runners built via __new__ are safe on
     # paths that check connector state.
     _kv_connector_driver: KVConnector | None = None
@@ -492,6 +495,11 @@ class MetalModelRunner:
         self._paged_attention_runtime: PagedAttentionRuntime | None = None
         self._paged_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_group_block_sizes: tuple[int, ...] = ()
+        # Scheduler KV groups a drafter owns outside the target's attention
+        # groups (e.g. Qwen4's MTP layer: every hybrid group holds one layer).
+        # Their block ids follow the target's in RequestState.block_ids; the
+        # target's contexts read only the leading groups.
+        self._drafter_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_state_group_indices: tuple[int, ...] = ()
         self._paged_request_seq_lens: dict[str, int] = {}  # req_id → seq_len
         # req_id → per-mamba-group scheduler block ids; keys GDN state slabs
@@ -1358,7 +1366,8 @@ class MetalModelRunner:
     ) -> list[list[int]]:
         """Copy scheduler cache groups owned by the installed paged runtime."""
         return self._copy_group_block_ids(
-            block_ids, self._paged_scheduler_group_indices
+            block_ids,
+            self._paged_scheduler_group_indices + self._drafter_scheduler_group_indices,
         )
 
     def _copy_state_block_ids(

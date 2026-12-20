@@ -458,9 +458,9 @@ def test_drafts_stop_at_the_scheduled_lookahead_slots():
     assert len(_drafts_of(out)["r"]) == 2
 
 
-def test_bind_cache_requires_a_target_attention_group():
-    """The runner only tracks block tables of the target's attention groups."""
-    with pytest.raises(NotImplementedError, match="target's attention"):
+def test_bind_cache_requires_a_tracked_group():
+    """The runner only tracks block tables of its target and drafter groups."""
+    with pytest.raises(NotImplementedError, match="not tracked"):
         _proposer(runner_groups=(1,))
 
 
@@ -468,6 +468,7 @@ def test_bind_cache_requires_a_target_attention_group():
     ("method", "model_type", "expected"),
     [
         ("mtp", "qwen3_5_mtp", True),
+        ("mtp", "qwen4_exp_mtp", True),
         ("mtp", "gemma4_assistant", False),
         ("ngram", "qwen3_5_mtp", False),
     ],

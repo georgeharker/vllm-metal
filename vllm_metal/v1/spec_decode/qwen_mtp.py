@@ -157,6 +157,26 @@ class QwenMTPProposer:
         dtype = self._runner.kv_cache_dtype
         if dtype is None:
             raise RuntimeError("KV cache dtype not initialized; load_model() first")
+        policy = getattr(self._runner, "_cache_policy", None)
+        qsa_indexer = policy.paged_qsa_indexer if policy is not None else None
+        if qsa_indexer is not None:
+            # Qwen4 past the dense bound: the target's attention pages carry
+            # QSA index rows. The MTP layer's attention runs dense (exact
+            # within the dense bound; past it only acceptance can differ, never
+            # output), but shares the page spec so it joins the target's group.
+            from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
+
+            return {
+                name: QSAAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=self._num_kv_heads,
+                    head_size=self._head_dim,
+                    dtype=MLX_TO_TORCH_DTYPE[dtype],
+                    compress_ratio=qsa_indexer.compress_ratio,
+                    index_head_dim=qsa_indexer.head_dim,
+                )
+                for name in self._layer_names
+            }
         return {
             name: AttentionSpec(
                 block_size=block_size,
@@ -179,12 +199,16 @@ class QwenMTPProposer:
             raise NotImplementedError(
                 "Qwen MTP requires its layers to share one scheduler KV group"
             )
-        runner_groups = self._runner._paged_scheduler_group_indices
+        # The MTP layers join a target attention group when the scheduler has
+        # room in one; otherwise (Qwen4) they get their own, tracked after the
+        # target's groups in RequestState.block_ids.
+        runner_groups = self._runner._paged_scheduler_group_indices + getattr(
+            self._runner, "_drafter_scheduler_group_indices", ()
+        )
         if group_index[0] not in runner_groups:
             raise NotImplementedError(
-                "Qwen MTP requires its layers in a scheduler KV group of the "
-                f"target's attention (got group {group_index[0]}, target "
-                f"groups {runner_groups})"
+                "Qwen MTP KV group is not tracked by the runner "
+                f"(got group {group_index[0]}, tracked groups {runner_groups})"
             )
         dtype = self._runner.kv_cache_dtype
         assert dtype is not None
