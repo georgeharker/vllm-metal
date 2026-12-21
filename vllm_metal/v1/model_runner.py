@@ -1060,6 +1060,10 @@ class MetalModelRunner:
         self._kv_connector_driver = _build_kv_connector_driver(
             self.vllm_config, storage.config, storage
         )
+        state_manager = getattr(runtime, "_state_manager", None)
+        if state_manager is not None:
+            # The connector saves this step's state blocks when it closes.
+            state_manager.require_step_publication()
 
     def _kv_connector(self) -> KVConnector:
         """The connector driver, in MRv2's shape; a no-op without a connector.

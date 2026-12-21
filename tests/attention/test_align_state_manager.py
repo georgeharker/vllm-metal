@@ -104,6 +104,7 @@ class TestAlignStateManager:
     ) -> None:
         cache = _make_cache()
         manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
+        manager.require_step_publication()  # a KV connector saves every step
         eval_calls = []
 
         def record_eval(*args, **kwargs):
@@ -132,6 +133,31 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
         assert len(eval_calls) == 1
+
+    def test_prefix_mode_without_connector_defers_until_checkpoint(self) -> None:
+        """Mid-block pending state stays pending; it lands at the block's end."""
+        cache = _make_cache()
+        manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
+
+        self._populate(manager, ["a"], [[[3]]], [(1, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert cache.has_pending_recurrent_state(0)  # no per-step pool scatter
+
+        # The next step stays inside the block: still no publication.
+        self._populate(manager, ["a"], [[[3]]], [(2, 1)])
+        assert cache.has_pending_recurrent_state(0)
+
+        # Ending on the block boundary makes a cacheable checkpoint.
+        self._populate(manager, ["a"], [[[3]]], [(3, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 10, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
 
     def test_long_prefill_materializes_crossed_state_blocks(self) -> None:
         cache = _make_cache()

@@ -57,7 +57,19 @@ class AlignStateManager:
         self._state_caches = tuple(state_caches)
         self._block_size = block_size
         self._prefix_caching = prefix_caching
+        # Pending (compact) state updates are published where a slab is read:
+        # before slot motion (copy-forward / zero-init) and at block-boundary
+        # checkpoints. A KV connector that saves state every step needs them
+        # published every step instead (``require_step_publication``).
+        # Publishing every step otherwise costs a full state-pool scatter per
+        # layer per step under speculative decoding, whose verify spans keep
+        # their state pending.
+        self._eager_publish = False
         self._needs_materialize = False
+
+    def require_step_publication(self) -> None:
+        """Publish pending state on every step (KV connectors save each step)."""
+        self._eager_publish = self._prefix_caching
 
     @property
     def needs_materialize(self) -> bool:
@@ -101,7 +113,7 @@ class AlignStateManager:
         # evaluation is deferred to the checkpoint boundaries below. Without
         # prefix caching, compact updates stay pending until a slot is copied,
         # reset, or released.
-        if self._prefix_caching:
+        if self._eager_publish:
             for state_cache in self._state_caches:
                 state_cache.apply_pending_states()
 
@@ -183,7 +195,7 @@ class AlignStateManager:
         still leaves the arrays in the lazy forward graph until a checkpoint,
         slot motion, or request release requires a host-visible barrier.
         """
-        if self._prefix_caching or self._needs_materialize:
+        if self._eager_publish or self._needs_materialize:
             for state_cache in self._state_caches:
                 state_cache.apply_pending_states()
         if not self._needs_materialize:

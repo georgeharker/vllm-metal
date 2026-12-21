@@ -220,6 +220,7 @@ def test_pipelined_decode_publishes_hybrid_state_before_next_offload(
         dtype=mx.float32,
     )
     manager = AlignStateManager((cache,), 4, prefix_caching=True)
+    manager.require_step_publication()  # as register_kv_connector_caches does
     manager._needs_materialize = False
     expected = np.full(tuple(cache.recurrent_states[0].shape[1:]), 9, dtype=np.float32)
     cache.write_recurrent_rows(
