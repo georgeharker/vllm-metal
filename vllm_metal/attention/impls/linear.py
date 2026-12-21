@@ -15,6 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.gated_delta import compute_g
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.gdn_lazy import (
@@ -102,6 +103,50 @@ class _GDNLazyPolicy:
         return not self.combined_qkvz_projection and self.expanded_recurrent_value_state
 
 
+_SEPARATE_PROJECTIONS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+
+
+def merge_gdn_input_projections(inner: nn.Module) -> tuple | None:
+    """Stack a Qwen3.5-style GDN's four input projections into one quantized table.
+
+    ``in_proj_qkv``, ``in_proj_z``, ``in_proj_b`` and ``in_proj_a`` read the
+    same input; with one quantization format they run as one qmm instead of
+    four. The originals are rebound to row views of the stacked table, so no
+    weights are duplicated and the unwrapped path is unchanged. Returns
+    ``(weight, scales, biases, (bits, group_size, mode), split_points)`` or
+    ``None`` when the module does not qualify. Decode-shaped calls (a few
+    rows) match the separate calls bit for bit; tiled prefill kernels can
+    round differently for the wider table, within bf16 rounding.
+    """
+    if not envs.VLLM_METAL_GDN_MERGED_PROJECTIONS:
+        return None
+    found = [getattr(inner, name, None) for name in _SEPARATE_PROJECTIONS]
+    projs = [p for p in found if isinstance(p, nn.QuantizedLinear)]
+    if len(projs) != len(found):
+        return None
+    formats = {(p.bits, p.group_size, getattr(p, "mode", "affine")) for p in projs}
+    if len(formats) != 1 or any("bias" in p for p in projs):
+        return None
+    if len({p.biases is None for p in projs}) != 1:
+        return None
+    weight = mx.concatenate([p.weight for p in projs], axis=0)
+    scales = mx.concatenate([p.scales for p in projs], axis=0)
+    biases = None
+    if projs[0].biases is not None:
+        biases = mx.concatenate([p.biases for p in projs], axis=0)
+    mx.eval(weight, scales, *([] if biases is None else [biases]))
+    splits, start = [], 0
+    for p in projs:
+        rows = slice(start, start + p.weight.shape[0])
+        p.weight, p.scales = weight[rows], scales[rows]
+        if biases is not None:
+            p.biases = biases[rows]
+        mx.eval(p.weight, p.scales, *([] if biases is None else [p.biases]))
+        start += p.weight.shape[0]
+        splits.append(start)
+    return weight, scales, biases, formats.pop(), tuple(splits[:-1])
+
+
 class GDNPagedAttentionWrapper(nn.Module):
     """Wraps a GDN linear attention module for paged state dispatch.
 
@@ -135,6 +180,8 @@ class GDNPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_gdn_state_cache", state_cache)
         object.__setattr__(self, "_gdn_lazy", GDNLazyKernels.shared())
         object.__setattr__(self, "_gdn_lazy_policy", _GDNLazyPolicy.from_module(inner))
+        object.__setattr__(self, "_gdn_merged_inputs", None)
+        object.__setattr__(self, "_gdn_merged_checked", False)
 
     def rebind_state_cache(
         self, state_cache: PagedStateCache, *, cache_idx: int
@@ -244,7 +291,32 @@ class GDNPagedAttentionWrapper(nn.Module):
                 axis=-1,
             )
         else:
-            # Qwen3.5 style: separate projections
+            # Qwen3.5 style: separate projections, run as one stacked qmm
+            # when they share a quantization format.
+            if not self._gdn_merged_checked:
+                object.__setattr__(
+                    self, "_gdn_merged_inputs", merge_gdn_input_projections(inner)
+                )
+                object.__setattr__(self, "_gdn_merged_checked", True)
+            merged = self._gdn_merged_inputs
+            if merged is not None:
+                weight, scales, biases, (bits, group_size, mode), splits = merged
+                mixed_qkv, z, b, a = mx.split(
+                    mx.quantized_matmul(
+                        x,
+                        weight,
+                        scales,
+                        biases,
+                        transpose=True,
+                        group_size=group_size,
+                        bits=bits,
+                        mode=mode,
+                    ),
+                    list(splits),
+                    axis=-1,
+                )
+                z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
+                return mixed_qkv, z, a, b
             mixed_qkv = inner.in_proj_qkv(x)  # [1, total_tokens, conv_dim]
             z = inner.in_proj_z(x)  # [1, total_tokens, Hv * Dv]
             z = z.reshape(1, total_tokens, -1, inner.head_v_dim)

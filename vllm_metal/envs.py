@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
     VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
+    VLLM_METAL_GDN_MERGED_PROJECTIONS: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
@@ -161,6 +162,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next graph build and submit overlap the in-flight GPU forward.
     # Set to "0" to force synchronous sampling.
     "VLLM_METAL_DECODE_PIPELINE": _bool("VLLM_METAL_DECODE_PIPELINE", True),
+    # Stacked GDN input projections (default on): when in_proj_qkv/z/b/a share
+    # one quantization format the paged GDN wrapper runs them as one qmm over
+    # row views of a stacked table (bit-identical for decode-shaped steps,
+    # bf16 rounding differences in prefill). Set to "0" for four calls.
+    "VLLM_METAL_GDN_MERGED_PROJECTIONS": _bool(
+        "VLLM_METAL_GDN_MERGED_PROJECTIONS", True
+    ),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
     # elementwise glue. Bitwise-identical on the quantized serving path;
