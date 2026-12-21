@@ -1716,6 +1716,40 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         assert req_state.token_ids == [1, 6]
 
+    def test_verifies_sampled_drafts_with_native_sampling(self) -> None:
+        runner = self._make_runner()
+        runner._native_sampling_enabled = True
+        runner._spec_decode_controller.sampled_verification = True
+        req_state = mr.RequestState(
+            token_ids=[1, 6],
+            prompt_len=1,
+            sampling_params=SamplingParams(temperature=0.7, seed=3),
+            generator=None,
+            generated_tokens=1,
+        )
+        decode_reqs = [("r0", req_state)]
+        segment = mr.PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 7),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(7,),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        scheduler_output = self._make_scheduler_output({"r0": 2}, {"r0": [7]})
+        # Logits peaked at 7 then 9: the seeded native draws accept the draft
+        # and add the bonus token, as plain seeded decode would emit.
+        self._install_paged_state(
+            runner, decode_reqs, (segment,), self._make_logits([7, 9]), scheduler_output
+        )
+
+        output = runner.sample_tokens(grammar_output=None)
+
+        assert output is not None
+        assert output.sampled_token_ids == [[7, 9]]
+        assert req_state.token_ids == [1, 6, 7, 9]
+
 
 class TestV1MetalModelRunnerExecuteModel:
     def _make_runner(self) -> mr.MetalModelRunner:

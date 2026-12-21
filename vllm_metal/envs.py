@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
+    VLLM_METAL_SPEC_SAMPLED_VERIFY: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
     VLLM_METAL_TQ_PREFILL: str = "auto"
@@ -173,6 +174,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampling on torch. Speculative drafts still use greedy verification.
     # Set to "0" to sample every non-greedy step with the torch sampler.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
+    # Speculative verification of sampled requests (default on; needs native
+    # sampling). Drafts stay greedy; verify rows draw the target's own sample.
+    # Set to "0" to draft and verify greedy requests only.
+    "VLLM_METAL_SPEC_SAMPLED_VERIFY": _bool("VLLM_METAL_SPEC_SAMPLED_VERIFY", True),
     # Experimental MLA Metal decode kernel (RFC #360). Off by default —
     # the MLA wrapper uses the MLX SDPA per-request slow path unless
     # this opt-in is set. Set to "1" to route absorbed-MLA decode

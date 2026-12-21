@@ -435,7 +435,11 @@ class MetalModelRunner:
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
-        self._spec_decode_controller = SpeculativeDecodeController()
+        self._spec_decode_controller = SpeculativeDecodeController(
+            sampled_verification=(
+                self._native_sampling_enabled and envs.VLLM_METAL_SPEC_SAMPLED_VERIFY
+            )
+        )
 
         self.model: Any = None
         self.model_args: dict[str, Any] = {}
@@ -2018,8 +2022,10 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
+        # Plain decode rows and completed prefills sample with this key
+        # (absent under structured outputs). Draft verification below takes
+        # the native key whenever native sampling is on: sampled drafted rows
+        # are never structured (the native random predicate excludes them).
         next_native_rng_key = (
             self._next_native_sample_key
             if self._native_sampling_enabled
@@ -2038,10 +2044,15 @@ class MetalModelRunner:
                 if segment.draft_token_ids
             ]
             if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
+                spec_token_ids = self._spec_decode_controller.verify(
                     logits,
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
+                    next_native_rng_key=(
+                        self._next_native_sample_key
+                        if self._native_sampling_enabled
+                        else None
+                    ),
                 )
                 for (decode_index, _, _), sampled_ids in zip(
                     spec_items,

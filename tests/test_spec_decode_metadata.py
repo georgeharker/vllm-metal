@@ -7,10 +7,12 @@ from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
@@ -607,3 +609,126 @@ def test_plain_scheduler_output_without_invalid_token_metadata():
     controller = SpeculativeDecodeController()
     assert controller.active_spec_decode_tokens(output) == {}
     controller.validate_supported(output, [], is_hybrid=False)
+
+
+class TestSampledVerification:
+    """One-hot (greedy-draft) rejection sampling against the native sampler."""
+
+    @staticmethod
+    def _state(params, generated=3):
+        return SimpleNamespace(sampling_params=params, generated_tokens=generated)
+
+    @staticmethod
+    def _segment(drafts, start_row=0):
+        return PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(1, *drafts),
+            start_row=start_row,
+            num_query_tokens=len(drafts) + 1,
+            draft_token_ids=tuple(drafts),
+            cache_start_pos=0,
+            block_ids=((0,),),
+        )
+
+    def test_sampled_requests_are_draftable_only_with_sampled_verification(self):
+        sampled = self._state(SamplingParams(temperature=0.7, top_p=0.9, seed=1))
+        penalised = self._state(SamplingParams(temperature=0.7, presence_penalty=0.5))
+        assert not SpeculativeDecodeController().can_draft("r0", sampled, [1])
+        controller = SpeculativeDecodeController(sampled_verification=True)
+        assert controller.can_draft("r0", sampled, [1])
+        assert not controller.can_draft("r0", penalised, [1])
+        # The greedy-only predicate keeps its meaning.
+        assert not controller.can_draft_greedy("r0", sampled, [1])
+
+    def test_seeded_rows_draw_what_plain_decode_draws_at_each_position(self):
+        params = SamplingParams(temperature=1.0, seed=7)
+        logits = mx.random.normal((1, 3, 64), key=mx.random.key(3))
+
+        def plain(row, output_length):
+            return int(
+                SamplingBatch.native_sample_tokens(
+                    logits[0, row : row + 1],
+                    [params],
+                    next_native_rng_key=lambda: mx.random.key(0),
+                    output_lengths=[output_length],
+                ).item()
+            )
+
+        first, second = plain(0, 3), plain(1, 4)
+        controller = SpeculativeDecodeController(sampled_verification=True)
+        out = controller.verify(
+            logits,
+            [("r0", self._state(params, generated=3))],
+            [self._segment([first, (second + 1) % 64])],
+            next_native_rng_key=lambda: mx.random.key(0),
+        )
+        # Draft 1 matches the target's draw and is kept; draft 2 does not and
+        # is replaced by the draw at that position.
+        assert out == [[first, second]]
+
+    def test_emitted_tokens_follow_the_target_distribution(self):
+        # Lossless regardless of the draft: the first emitted token is the
+        # target's sample, so its frequencies follow softmax(logits[0]).
+        params = SamplingParams(temperature=1.0)
+        row0 = mx.array([2.0, 1.0, 0.0, -1.0])
+        logits = mx.stack([row0, mx.zeros(4)])[None]
+        probs = np.array(mx.softmax(row0))
+        controller = SpeculativeDecodeController(sampled_verification=True)
+        counter = iter(range(10**9))
+        trials, counts = 4000, np.zeros(4)
+        for _ in range(trials):
+            out = controller.verify(
+                logits,
+                [("r0", self._state(params))],
+                [self._segment([3])],  # an unlikely draft
+                next_native_rng_key=lambda: native_sampling_key(
+                    0, next(counter), domain="engine"
+                ),
+            )
+            counts[out[0][0]] += 1
+        sigma = np.sqrt(trials * probs * (1 - probs))
+        assert np.all(np.abs(counts - trials * probs) < 4 * sigma + 1)
+
+    def test_mixed_greedy_and_sampled_rows(self):
+        greedy = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.0), generated_tokens=2
+        )
+        sampled = self._state(SamplingParams(temperature=1.0, seed=5))
+        logits = mx.zeros((1, 4, 16))
+        logits = logits.at[0, 0, 9].add(10.0).at[0, 1, 4].add(10.0)
+        controller = SpeculativeDecodeController(sampled_verification=True)
+        g_seg = PagedDecodeSegment(
+            req_id="g",
+            input_token_ids=(1, 9),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(9,),
+            cache_start_pos=0,
+            block_ids=((0,),),
+        )
+        s_seg = PagedDecodeSegment(
+            req_id="s",
+            input_token_ids=(1, 3),
+            start_row=2,
+            num_query_tokens=2,
+            draft_token_ids=(3,),
+            cache_start_pos=0,
+            block_ids=((1,),),
+        )
+        out = controller.verify(
+            logits,
+            [("g", greedy), ("s", sampled)],
+            [g_seg, s_seg],
+            next_native_rng_key=lambda: mx.random.key(0),
+        )
+        assert out[0] == [9, 4]  # greedy rows: argmax, draft accepted, bonus argmax
+        assert 1 <= len(out[1]) <= 2
+
+    def test_sampled_rows_need_the_native_key(self):
+        controller = SpeculativeDecodeController(sampled_verification=True)
+        with pytest.raises(RuntimeError, match="native sampling key"):
+            controller.verify(
+                mx.zeros((1, 2, 8)),
+                [("r0", self._state(SamplingParams(temperature=1.0)))],
+                [self._segment([1])],
+            )
