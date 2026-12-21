@@ -720,3 +720,87 @@ class TestQSAPagedRuntime:
         ] * 2
         for want, got in results:
             np.testing.assert_allclose(got, want, atol=2e-3)
+
+
+class TestQwen4VerifyRollback:
+    """A partially accepted verify span leaves GDN, PLE and QSA state as if
+    only the committed rows had run (tiny Qwen4, sparse past 19 tokens)."""
+
+    @pytest.mark.parametrize("committed", [1, 2, 3, 4])
+    def test_decode_after_partial_accept_matches_mlx_vlm(self, committed) -> None:
+        from vllm_metal.attention import spec_verify_fixups
+        from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+        from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
+
+        mx.random.seed(8007)
+        reference_lm = _tiny_qwen4_language_model(**TINY_INDEXER)
+        _randomize(reference_lm)
+        paged_lm = _tiny_qwen4_language_model(**TINY_INDEXER)
+        paged_lm.update(reference_lm.parameters())
+        args = paged_lm.args
+        plan = build_hybrid_runtime_plan(
+            asdict(args), 8, (torch.float32, torch.float32)
+        )
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+        initialize_hybrid_runtime(
+            runtime,
+            160,
+            block_size=16,
+            num_kv_heads=args.num_key_value_heads,
+            head_dim=args.head_dim,
+            qsa_pages=True,
+        )
+        runtime.patch_model(paged_lm)
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        num_state_groups = len(runtime.state_scheduler_group_indices())
+        kv_blocks = {"a": [[4 * g + i for i in range(4)] for g in range(num_kv_groups)]}
+        state_blocks = {"a": [120 + g for g in range(num_state_groups)]}
+        steps = _PagedQwen4Steps(
+            reference_lm,
+            paged_lm,
+            runtime,
+            kv_blocks=kv_blocks,
+            state_blocks=state_blocks,
+            block_size=16,
+        )
+        tokens = list(range(9, 69))
+        junk = [101, 102, 103]
+
+        def accept(rows: int) -> None:
+            for state_cache in runtime.state_caches:
+                if state_cache.spec_verify_stash is not None:
+                    apply_spec_decode_acceptance(
+                        state_cache, GDNLazyKernels.shared(), [rows]
+                    )
+            spec_verify_fixups.apply([rows])
+
+        def verify(at: int, rows: int) -> None:
+            """Verify a 4-row span at ``at`` committing ``rows`` of it."""
+            spec_verify_fixups.clear()
+            for state_cache in runtime.state_caches:
+                state_cache.spec_verify_stash = None
+            span = tokens[at : at + rows] + junk[: 4 - rows]
+            # The reference only ever sees the committed rows.
+            steps.run(("a",), (span,), 1)
+            accept(rows)
+            steps._offsets["a"] = at + rows
+            # Rebuild the reference from scratch over the committed tokens.
+            steps._reference_caches["a"] = reference_lm.make_cache()
+            reference_lm.model(
+                mx.array([tokens[: at + rows]]),
+                cache=steps._reference_caches["a"],
+            )
+
+        # 22-token prefill (past the sparse bound, ends mid-group), then two
+        # verify spans with the parametrized accept, then plain decode.
+        results = steps.run(("a",), (tokens[:22],), 0)
+        at = 22
+        verify(at, committed)
+        at += committed
+        verify(at, committed)
+        at += committed
+        for _ in range(6):
+            results += steps.run(("a",), (tokens[at : at + 1],), 1)
+            at += 1
+        for want, got in results:
+            np.testing.assert_allclose(got, want, atol=2e-3)

@@ -466,3 +466,58 @@ class TestPLEPagedWrapper:
         assert patched == 9
         for want, got in results:
             np.testing.assert_allclose(got, want, atol=2e-3)
+
+
+class TestPLEVerifyRollback:
+    """A partial accept leaves PLE state as if only the committed rows ran."""
+
+    @pytest.mark.parametrize("committed", [1, 2, 3, 4])
+    def test_partial_accept_matches_native_decode_of_committed_rows(
+        self, committed
+    ) -> None:
+        from vllm_metal.attention import spec_verify_fixups
+
+        layer = _tiny_ple_layer()
+        width = 64
+        prompt, span, after = [3, 7, 11, 13, 17], [19, 23, 29, 31], [37]
+        mx.random.seed(1)
+        h_prompt = mx.random.normal((1, len(prompt), width))
+        h_span = mx.random.normal((1, len(span), width))
+        h_after = mx.random.normal((1, len(after), width))
+
+        # Native: prompt, then only the committed span rows, then the next token.
+        native = ArraysCache(4)
+        layer(h_prompt, mx.array([prompt]), native, None)
+        layer(h_span[:, :committed], mx.array([span[:committed]]), native, None)
+        want = layer(h_after, mx.array([after]), native, None)
+
+        state_cache = PagedStateCache(
+            [
+                DenseStateViews([mx.zeros((1, 9, width))]),
+                DenseStateViews([mx.zeros((1, 2))]),
+            ]
+        )
+        wrapper = PLEPagedWrapper(layer, 1, 0, state_cache)
+
+        def run(hidden, ids, offset, *, decode):
+            set_context(
+                PagedAttentionContext(
+                    slot_mapping=[],
+                    offsets=[offset],
+                    cu_seqlens=[0, len(ids)],
+                    state_slot_mapping=[0],
+                    num_decode_requests=1 if decode else 0,
+                )
+            )
+            try:
+                return wrapper(hidden, mx.array([ids]), None, None)
+            finally:
+                clear_context()
+
+        spec_verify_fixups.clear()
+        run(h_prompt, prompt, 0, decode=False)
+        run(h_span, span, len(prompt), decode=True)
+        spec_verify_fixups.apply([committed])
+        got = run(h_after, after, len(prompt) + committed, decode=True)
+
+        np.testing.assert_allclose(np.array(got), np.array(want), atol=1e-5)
