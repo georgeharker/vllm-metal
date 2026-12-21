@@ -2625,7 +2625,9 @@ class TestQwen4HybridHook:
         assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
         assert model_config.hf_text_config.model_type == "qwen4_exp_text"
         assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
-        assert vllm_config.cache_config.enable_prefix_caching is False
+        # Qwen4 keeps prefix caching: PLE state is checkpointed by the align
+        # manager like a conv state and QSA index pages are block-shared.
+        assert vllm_config.cache_config.enable_prefix_caching is True
 
 
 class TestKvBudgetBytes:
