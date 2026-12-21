@@ -844,9 +844,14 @@ class MetalPlatform(Platform):
                 model_config.hf_text_config.model_type
             )
             if vllm_config.speculative_config is not None:
+                from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp
+
                 spec_method = vllm_config.speculative_config.method
+                hybrid_validated = spec_method == "ngram" or is_qwen_mtp(
+                    vllm_config.speculative_config
+                )
                 if (
-                    spec_method != "ngram"
+                    not hybrid_validated
                     or state_family.label not in SPEC_STATE_FAMILIES
                 ):
                     # Verify-span staging and acceptance rollback exist for
@@ -859,10 +864,10 @@ class MetalPlatform(Platform):
                     # forward.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method on GDN-family and "
-                        "Qwen4 targets only; this configuration pairs method "
-                        f"{spec_method!r} with the {state_family.label!r} "
-                        "state family."
+                        "implemented for the ngram method and Qwen MTP on "
+                        "GDN-family and Qwen4 targets only; this configuration "
+                        f"pairs method {spec_method!r} with the "
+                        f"{state_family.label!r} state family."
                     )
             if cache_config.enable_prefix_caching:
                 if not state_family.supports_prefix_caching:
@@ -871,10 +876,11 @@ class MetalPlatform(Platform):
                         f"the {state_family.label!r} state family does not "
                         "support prefix caching",
                     )
-                # ngram+GDN is the one hybrid speculative configuration that
-                # keeps align-mode prefix caching: verification stages GDN
-                # state per verify span and caps drafts at the state-block
-                # boundary (gdn_spec), keeping align-mode checkpoints exact.
+                # ngram and Qwen3.5 MTP on GDN keep align-mode prefix caching:
+                # verification stages GDN state per verify span and both
+                # proposers cap drafts at the state-block boundary (gdn_spec),
+                # keeping align-mode checkpoints exact; the MTP layer's KV is
+                # scheduler-owned, hashed with vLLM's one-token MTP lookahead.
                 # Every other hybrid+speculative combination was rejected
                 # above, so no APC downgrade for speculators remains here.
 
