@@ -11,6 +11,7 @@ import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 
 import vllm_metal.envs as envs
+from vllm_metal.attention.spec_verify_fixups import SPEC_STATE_FAMILIES
 from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
@@ -844,18 +845,22 @@ class MetalPlatform(Platform):
             )
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
-                if spec_method != "ngram" or state_family.label != "gdn":
-                    # The verify-span staging and acceptance rollback live in
-                    # the GDN state wrapper only; other hybrid state families
-                    # (mamba2, KDA, shortconv) would silently corrupt their
-                    # recurrent state on a partial accept, and the other
-                    # speculators are not validated on any hybrid target.
+                if (
+                    spec_method != "ngram"
+                    or state_family.label not in SPEC_STATE_FAMILIES
+                ):
+                    # Verify-span staging and acceptance rollback exist for
+                    # GDN state and Qwen4's PLE/QSA state (spec_verify_fixups);
+                    # other hybrid state families (mamba2, KDA, shortconv)
+                    # would silently corrupt their recurrent state on a
+                    # partial accept, and the other speculators are not
+                    # validated on any hybrid target.
                     # Reject at config time rather than at the first verify
                     # forward.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method on GDN-family "
-                        "targets only; this configuration pairs method "
+                        "implemented for the ngram method on GDN-family and "
+                        "Qwen4 targets only; this configuration pairs method "
                         f"{spec_method!r} with the {state_family.label!r} "
                         "state family."
                     )

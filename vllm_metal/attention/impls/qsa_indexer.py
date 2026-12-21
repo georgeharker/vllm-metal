@@ -341,8 +341,12 @@ class PagedQSAIndexer:
 
     def update(
         self, qk: mx.array, plan: QSAStepPlan, tables: mx.array, block_size: int
-    ) -> None:
-        """Write the raw keys of open groups and the key of each closed group."""
+    ) -> list[mx.array]:
+        """Write the raw keys of open groups and the key of each closed group.
+
+        Returns the open-group raw keys the step read (rows of
+        ``plan.read_requests``/``plan.read_positions``), for verify fixups.
+        """
         geometry, indexer = self._geometry, self._attention.indexer
         ratio, width = geometry.compress_ratio, geometry.head_dim
         rows_per_page = block_size // ratio
@@ -379,6 +383,7 @@ class PagedQSAIndexer:
                 plan.write_positions % ratio,
                 after=reused,
             )
+        return reused
 
     def select(
         self, qk: mx.array, plan: QSAStepPlan, tables: mx.array, block_size: int

@@ -296,7 +296,9 @@ class TestSpecDecodePolicy:
     def test_hybrid_rejects_non_gdn_state_family(self) -> None:
         # The verify-span staging and acceptance rollback live in the GDN
         # state wrapper only; other hybrid families have no rollback.
-        with pytest.raises(NotImplementedError, match="GDN state family only"):
+        with pytest.raises(
+            NotImplementedError, match="GDN and Qwen4 state families only"
+        ):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],

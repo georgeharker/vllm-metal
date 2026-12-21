@@ -54,6 +54,7 @@ from vllm.v1.worker.gpu.kv_connector import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 
 from vllm_metal import envs
+from vllm_metal.attention import spec_verify_fixups
 from vllm_metal.attention.context import (
     OffsetCache,
     clear_context,
@@ -615,7 +616,7 @@ class MetalModelRunner:
                 if self.hybrid_runtime_plan is not None
                 else None
             )
-            if family != "gdn":
+            if family not in spec_verify_fixups.SPEC_STATE_FAMILIES:
                 return (
                     "window mode does not support non-GDN hybrid state "
                     f"families (this target is {family!r})"
@@ -1499,6 +1500,7 @@ class MetalModelRunner:
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
             for state_cache in hybrid_runtime.state_caches:
                 state_cache.spec_verify_stash = None
+        spec_verify_fixups.clear()
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -2158,6 +2160,8 @@ class MetalModelRunner:
                     apply_spec_decode_acceptance(
                         state_cache, GDNLazyKernels.shared(), committed_rows
                     )
+            # PLE / QSA state staged by the same verify forward.
+            spec_verify_fixups.apply(committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(

@@ -15,6 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
 
+from vllm_metal.attention import spec_verify_fixups
 from vllm_metal.attention.attention_contracts import attention_contract_for
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.qsa_cache import QSAIndexerCache
@@ -173,6 +174,75 @@ class QSAPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_cache_idx", cache_idx)
         self._indexer.rebind(index_cache, cache_idx)
 
+    def _register_open_key_fixup(
+        self,
+        verify: list[int],
+        ctx: Any,
+        qk: mx.array,
+        plan: QSAStepPlan,
+        reused: list[mx.array],
+        tables: mx.array,
+        block_size: int,
+    ) -> None:
+        """Restore the open group's raw keys of requests that rejected a draft.
+
+        A page keeps raw keys for one open group. When a verify span closes the
+        group that its committed prefix leaves open, the step writes no open
+        keys for it (and a later group's keys may overwrite its rows), so a
+        request committing ``c`` rows needs that group's committed raw keys put
+        back. Compressed keys of groups the span closed past the committed
+        prefix are never scored before the group closes again.
+        """
+        ratio = self._geometry.compress_ratio
+        width = self._geometry.head_dim
+        raw_keys = qk[:, self._geometry.n_heads * width :]
+        reused_keys = mx.concatenate(reused) if reused else None
+        read_requests = plan.read_requests.tolist()
+        read_positions = plan.read_positions.tolist()
+        index_cache, layer = self._indexer._index_cache, self._cache_idx
+        spans = []
+        for request in verify:
+            lo, hi = ctx.cu_seqlens[request], ctx.cu_seqlens[request + 1]
+            end = ctx.context_lens[request]
+            spans.append((request, lo, end - (hi - lo), end))
+
+        def fixup(committed_rows) -> None:
+            keys, pages, rows = [], [], []
+            for request, lo, start, end in spans:
+                committed = committed_rows[request]
+                if committed == end - start:
+                    continue
+                open_end = start + committed
+                open_start = open_end // ratio * ratio
+                if open_start == open_end or open_start + ratio > end:
+                    # Nothing open, or the span never closed the open group:
+                    # its committed raw keys were written as open keys.
+                    continue
+                for position in range(open_start, open_end):
+                    if position >= start:
+                        keys.append(raw_keys[lo + position - start])
+                    else:
+                        assert reused_keys is not None
+                        index = next(
+                            k
+                            for k, (r, p) in enumerate(
+                                zip(read_requests, read_positions, strict=True)
+                            )
+                            if r == request and p == position
+                        )
+                        keys.append(reused_keys[index])
+                    pages.append(tables[request, position // block_size])
+                    rows.append(position % ratio)
+            if keys:
+                index_cache.write_open(
+                    layer,
+                    mx.stack(keys),
+                    mx.stack(pages).astype(mx.int32),
+                    mx.array(rows, dtype=mx.int32),
+                )
+
+        spec_verify_fixups.register(fixup)
+
     def __call__(
         self,
         x: mx.array,
@@ -193,7 +263,14 @@ class QSAPagedAttentionWrapper(nn.Module):
             dtype=mx.int32,
         )
         qk = inner.indexer.index_qk_proj(x)[0]
-        self._indexer.update(qk, plan, tables, group.block_size)
+        reused = self._indexer.update(qk, plan, tables, group.block_size)
+        verify = spec_verify_fixups.verify_request_indices(
+            ctx.num_decode_requests, ctx.cu_seqlens
+        )
+        if verify:
+            self._register_open_key_fixup(
+                verify, ctx, qk, plan, reused, tables, group.block_size
+            )
         selected_groups = self._indexer.select(qk, plan, tables, group.block_size)
         if plan.score_batches:
             logger.info_once(

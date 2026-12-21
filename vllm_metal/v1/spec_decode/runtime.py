@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_metal.attention.spec_verify_fixups import SPEC_STATE_FAMILIES
 from vllm_metal.v1.sampling_batch import SamplingBatch
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 
@@ -137,16 +138,17 @@ class SpeculativeDecodeController:
         # Hybrid GDN targets verify n-gram drafts through packed decode spans:
         # full-attention layers take the extra query rows, the GDN layers run
         # their state scan over the span, and the acceptance fixup in gdn_spec
-        # rolls partial accepts back to the accepted depth. The staging and
-        # fixup live in the GDN state wrapper only — other hybrid state
+        # rolls partial accepts back to the accepted depth; Qwen4's PLE and
+        # QSA state roll back through spec_verify_fixups. Other hybrid state
         # families (mamba2, KDA, shortconv) have no rollback, so a partial
         # accept would silently corrupt their recurrent state — and the other
         # speculators are not validated on hybrid targets yet.
         if active_spec_tokens and is_hybrid:
-            if hybrid_family is not None and hybrid_family != "gdn":
+            if hybrid_family is not None and hybrid_family not in SPEC_STATE_FAMILIES:
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    f"Metal is implemented for the GDN state family only; "
+                    "Metal is implemented for the GDN and Qwen4 state "
+                    "families only; "
                     f"this target's state family is {hybrid_family!r}."
                 )
             method = (
