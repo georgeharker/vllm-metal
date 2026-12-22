@@ -149,12 +149,15 @@ class _Controller:
         return eligible
 
 
-def _proposer(*, merge_verify_windows: bool = True, runner_groups=(0,)):
+def _proposer(
+    *, merge_verify_windows: bool = True, runner_groups=(0,), drafter_groups=()
+):
     drafter = _drafter()
     runner = SimpleNamespace(
         kv_cache_dtype=mx.float16,
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
         _paged_scheduler_group_indices=runner_groups,
+        _drafter_scheduler_group_indices=drafter_groups,
         merge_verify_windows=merge_verify_windows,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
@@ -462,6 +465,38 @@ def test_bind_cache_requires_a_tracked_group():
     """The runner only tracks block tables of its target and drafter groups."""
     with pytest.raises(NotImplementedError, match="not tracked"):
         _proposer(runner_groups=(1,))
+
+
+def test_bind_cache_accepts_a_drafter_owned_group():
+    """A drafter may own a scheduler group outside the target's (Qwen4 hybrids
+    give every layer its own group); the runner tracks it after the target's."""
+    proposer, *_ = _proposer(runner_groups=(1,), drafter_groups=(0,))
+    assert proposer._block_ids_index == 1  # target groups first, then drafter's
+
+
+def test_kv_specs_use_qsa_pages_for_a_qsa_target():
+    """With a QSA target the MTP pages take the target's QSA page format."""
+    from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
+    from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
+
+    geometry = QSAIndexerGeometry(
+        n_heads=2, head_dim=32, compress_ratio=4, token_budget=64
+    )
+    runner = SimpleNamespace(
+        kv_cache_dtype=mx.float16,
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
+        _paged_scheduler_group_indices=(0,),
+        merge_verify_windows=True,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        _cache_policy=SimpleNamespace(paged_qsa_indexer=geometry),
+    )
+    proposer = QwenMTPProposer(
+        drafter=_drafter(), runner=runner, controller=_Controller()
+    )
+    specs = proposer.kv_specs(BLOCK_SIZE)
+    assert specs and all(isinstance(spec, QSAAttentionSpec) for spec in specs.values())
+    spec = next(iter(specs.values()))
+    assert spec.compress_ratio == 4 and spec.index_head_dim == 32
 
 
 @pytest.mark.parametrize(

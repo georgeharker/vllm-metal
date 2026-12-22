@@ -160,10 +160,11 @@ class QwenMTPProposer:
         policy = getattr(self._runner, "_cache_policy", None)
         qsa_indexer = policy.paged_qsa_indexer if policy is not None else None
         if qsa_indexer is not None:
-            # Qwen4 past the dense bound: the target's attention pages carry
-            # QSA index rows. The MTP layer's attention runs dense (exact
-            # within the dense bound; past it only acceptance can differ, never
-            # output), but shares the page spec so it joins the target's group.
+            # Qwen4: the target's attention pages carry QSA index rows after
+            # the K/V rows. The MTP layer's pages use the same QSA page spec,
+            # and bind_cache runs its attention as paged QSA, the sparse
+            # attention the head was trained with (the dense paged SDPA kernels
+            # cannot address pages that carry extra rows).
             from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
 
             return {

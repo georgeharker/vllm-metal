@@ -269,6 +269,9 @@ class MultimodalRuntimeAdapter(Protocol):
 class ModelAdapter(Protocol):
     """Model-specific hooks used by runner and cache orchestration."""
 
+    # Set by a drafter that reads Qwen4's pre-mixer hyper-connection state.
+    capture_pre_mixer_hidden: bool
+
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
