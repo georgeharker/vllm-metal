@@ -43,6 +43,26 @@ from vllm_metal.attention.state import AlignStateManager
 logger = init_logger(__name__)
 
 
+def check_qsa_checkpoint_alignment(
+    state_block_size: int, qsa_indexer: QSAIndexerGeometry
+) -> None:
+    """Require state checkpoints to fall where QSA keeps no open group.
+
+    QSA keeps the raw keys of the current, not-yet-compressed group of
+    ``compress_ratio`` positions outside the align-mode state slabs. Prefix
+    caching restores a request from a checkpoint at a state-block boundary,
+    so that boundary must be a multiple of the compression ratio: then no
+    open group exists there and nothing outside the slabs needs restoring.
+    """
+    if state_block_size % qsa_indexer.compress_ratio:
+        raise NotImplementedError(
+            "Prefix caching with QSA needs the hybrid state block size "
+            f"({state_block_size}) to be a multiple of the QSA compression "
+            f"ratio ({qsa_indexer.compress_ratio}); state checkpoints would "
+            "otherwise split an open index group."
+        )
+
+
 class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     """Execute attention and state layers through their registered wrappers."""
 
@@ -136,6 +156,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
         state_spec = self.storage.specs[state_names[0]]
         assert isinstance(state_spec, MambaSpec)
+        if self._prefix_caching and self._qsa is not None:
+            check_qsa_checkpoint_alignment(state_spec.block_size, self._qsa[1])
         self._state_manager = AlignStateManager(
             self._state_caches,
             state_spec.block_size,

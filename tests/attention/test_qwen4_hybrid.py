@@ -521,3 +521,29 @@ class TestPLEVerifyRollback:
         got = run(h_after, after, len(prompt) + committed, decode=True)
 
         np.testing.assert_allclose(np.array(got), np.array(want), atol=1e-5)
+
+
+class TestQSACheckpointAlignment:
+    """Prefix caching restores at state-block boundaries; QSA must be closed there."""
+
+    @staticmethod
+    def _geometry(ratio):
+        from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
+
+        return QSAIndexerGeometry(
+            n_heads=4, head_dim=32, compress_ratio=ratio, token_budget=64
+        )
+
+    def test_aligned_block_sizes_pass(self):
+        from vllm_metal.attention.runtime.hybrid import check_qsa_checkpoint_alignment
+
+        for block in (1056, 528, 16):
+            check_qsa_checkpoint_alignment(block, self._geometry(4))
+
+    def test_misaligned_block_size_is_rejected(self):
+        from vllm_metal.attention.runtime.hybrid import check_qsa_checkpoint_alignment
+
+        with pytest.raises(
+            NotImplementedError, match="multiple of the QSA compression ratio"
+        ):
+            check_qsa_checkpoint_alignment(1058, self._geometry(4))
