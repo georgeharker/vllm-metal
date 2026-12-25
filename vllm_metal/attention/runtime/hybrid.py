@@ -262,6 +262,11 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         text_model: Any = getattr(model, "language_model", model)
         if callable(getattr(text_model, "_batch_invariant_decode", None)):
             text_model._batch_invariant_decode = None
+        from vllm_metal.attention.runtime.qwen4_hyper import fuse_hyper_connections
+
+        n_hc = fuse_hyper_connections(text_model)
+        if n_hc:
+            logger.info("Metal: fused %d Qwen4 hyper-connection blocks.", n_hc)
         n = batch_row_invariant_projections(text_model)
         if n:
             logger.info("Metal: batched %d row-invariant projections.", n)

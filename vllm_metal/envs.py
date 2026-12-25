@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_QWEN4_BATCHED_PROJECTIONS: bool = True
+    VLLM_METAL_QWEN4_FUSED_HYPER_CONNECTIONS: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
@@ -168,6 +169,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # mlx-vlm's per-row arithmetic.
     "VLLM_METAL_QWEN4_BATCHED_PROJECTIONS": _bool(
         "VLLM_METAL_QWEN4_BATCHED_PROJECTIONS", True
+    ),
+    # Fused Qwen4 hyper-connection blocks (default on): the two projections
+    # of each block's normalized input run as one qmm over a stacked table
+    # of row views. Set to "0" to run mlx-vlm's blocks unchanged.
+    "VLLM_METAL_QWEN4_FUSED_HYPER_CONNECTIONS": _bool(
+        "VLLM_METAL_QWEN4_FUSED_HYPER_CONNECTIONS", True
     ),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
