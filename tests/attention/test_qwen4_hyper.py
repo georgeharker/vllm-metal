@@ -15,6 +15,7 @@ from vllm_metal.attention.runtime.hybrid import (  # noqa: E402
 from vllm_metal.attention.runtime.qwen4_hyper import (  # noqa: E402
     FusedHyperConnection,
     fuse_hyper_connections,
+    group_rms_norm,
 )
 
 _CFG = SimpleNamespace(hc_count=4, hidden_size=128, rms_norm_eps=1e-6, hc_lowrank=64)
@@ -103,3 +104,26 @@ def test_env_switch_leaves_blocks_alone(monkeypatch):
     model = _model()
     assert fuse_hyper_connections(model) == 0
     assert type(model.layers[0].attn_hyper_connection) is q4.Qwen4ExpGatedResidual
+
+
+# One rounding step of each output dtype (two for fp32, whose output exposes
+# the summation order and rsqrt rounding directly).
+_STEP = {mx.bfloat16: 2.0**-7, mx.float16: 2.0**-10, mx.float32: 2.0**-21}
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("rows", [1, 7, 64])
+def test_group_rms_norm_matches_mlx_vlm_to_one_rounding_step(dtype, rows):
+    # Same fp32 formula; only the summation order differs, which flips the
+    # final rounding of a few elements by one step.
+    hc, d = 4, 2048
+    norm = q4.Qwen4ExpRMSNorm(hc * d, group_size=d, eps=1e-6)
+    norm.weight = 0.1 * mx.random.normal((hc * d,), key=mx.random.key(7))
+    x = (3 * mx.random.normal((1, rows, hc * d), key=mx.random.key(rows))).astype(dtype)
+    ref, out = norm(x), group_rms_norm(x, norm.weight, hc, d, norm.eps)
+    mx.eval(ref, out)
+    r32, o32 = ref.astype(mx.float32), out.astype(mx.float32)
+    step = _STEP[dtype] * mx.maximum(mx.abs(r32), mx.abs(o32))
+    assert bool(mx.all(mx.abs(r32 - o32) <= step))
+    if dtype != mx.float32:
+        assert float((ref != out).sum()) / ref.size < 1e-3

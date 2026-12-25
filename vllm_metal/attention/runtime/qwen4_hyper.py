@@ -2,8 +2,8 @@
 """Fewer-dispatch Qwen4 hyper-connection blocks.
 
 Qwen4 decode is bound by kernel count: each of its 81 hyper-connection blocks
-runs an RMSNorm and three small quantized projections on the same normalized
-input. ``FusedHyperConnection`` wraps an mlx-vlm ``Qwen4ExpGatedResidual``
+runs a grouped RMSNorm and three small quantized projections. The norm runs
+as one Metal kernel computing mlx-vlm's formula in fp32. ``FusedHyperConnection`` wraps an mlx-vlm ``Qwen4ExpGatedResidual``
 per instance and runs ``input_mix_weight_down`` and ``block_inject_weight``
 as one quantized matmul over a stacked table (the originals become row views
 of it, so nothing is duplicated). It reuses mlx-vlm's pointwise functions:
@@ -20,6 +20,61 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from vllm_metal import envs
+
+# One threadgroup per (row, stream): fp32 sum of squares, then
+# x * rsqrt(mean + eps) * (1 + w[stream]), as mlx-vlm's grouped Qwen4 RMSNorm.
+_GROUP_RMS_NORM_SOURCE = """
+    uint g = threadgroup_position_in_grid.y;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float partial[32];
+    const uint base = g * D;
+    float acc = 0.0f;
+    for (uint i = t; i < D; i += TG) {
+        float v = float(x[base + i]);
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float v = lane < (TG / 32) ? partial[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0) partial[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = metal::precise::rsqrt(partial[0] / float(D) + EPS);
+    const uint wbase = (g % HC) * D;
+    for (uint i = t; i < D; i += TG) {
+        out[base + i] = static_cast<T>(float(x[base + i]) * r * (1.0f + float(w[wbase + i])));
+    }
+"""
+_THREADS = 256
+_norm_kernels: dict[float, Any] = {}
+
+
+def group_rms_norm(
+    x: mx.array, weight: mx.array, hc: int, d: int, eps: float
+) -> mx.array:
+    """mlx-vlm's grouped Qwen4 RMSNorm (``hc`` streams of ``d``) as one kernel."""
+    kernel: Any = _norm_kernels.get(eps)
+    if kernel is None:
+        kernel = mx.fast.metal_kernel(
+            name="qwen4_hc_group_rms_norm",
+            input_names=["x", "w"],
+            output_names=["out"],
+            source=_GROUP_RMS_NORM_SOURCE.replace("EPS", repr(float(eps)) + "f"),
+        )
+        _norm_kernels[eps] = kernel
+    return kernel(
+        inputs=[x, weight],
+        template=[("T", x.dtype), ("D", d), ("HC", hc), ("TG", _THREADS)],
+        grid=(_THREADS, x.size // d, 1),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 def _quantized(module: Any) -> Any:
@@ -80,7 +135,10 @@ class FusedHyperConnection(nn.Module):
         stacked = state["stacked"]
         if stacked is None:
             return inner(hyper_input)
-        normed = inner.hc_norm(hyper_input)
+        norm = inner.hc_norm
+        normed = group_rms_norm(
+            hyper_input, norm.weight, inner.hc_count, inner.hidden_size, norm.eps
+        )
         weight, scales, biases, (bits, group_size, mode) = stacked
         projected = mx.quantized_matmul(
             normed,
