@@ -44,6 +44,45 @@ from vllm_metal.attention.state import AlignStateManager
 
 logger = init_logger(__name__)
 
+# mlx-vlm's Qwen4 model runs these quantized projections with per-row
+# singleton arithmetic whenever a step has several rows, so its own
+# speculative verification sees decode-identical logits. Paged verification
+# here is lossless by rejection sampling, so the batched projection is enough.
+ROW_INVARIANT_PROJECTIONS = ("block_inject_weight", "shared_expert_gate")
+
+
+class BatchedProjection(nn.Module):
+    """Hold a quantized projection so mlx-vlm calls it as an ordinary batch.
+
+    mlx-vlm's ``singleton_quantized_linear`` only handles its quantized-linear
+    types and otherwise falls back to ``linear(x)``; this wrapper is not one.
+    """
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.inner(x)
+
+
+def batch_row_invariant_projections(model: nn.Module) -> int:
+    """Wrap Qwen4's row-invariant projections in ``model``; return how many."""
+    if not envs.VLLM_METAL_QWEN4_BATCHED_PROJECTIONS or not isinstance(
+        model, nn.Module
+    ):
+        return 0
+    targets = [
+        (module, name)
+        for _, module in model.named_modules()
+        for name in ROW_INVARIANT_PROJECTIONS
+        if name in module and isinstance(module[name], nn.QuantizedLinear)
+    ]
+    for module, name in targets:
+        module[name] = BatchedProjection(module[name])
+    return len(targets)
+
+
 # Below this many parameters the per-layer hand-off costs more than the overlap
 # saves (Qwen3.5-0.8B loses about 8%); above it the overlap is a clear gain.
 _ASYNC_LAYER_EVAL_MIN_PARAMS = 3_000_000_000
@@ -327,6 +366,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         text_model: Any = getattr(model, "language_model", model)
         if callable(getattr(text_model, "_batch_invariant_decode", None)):
             text_model._batch_invariant_decode = None
+
+        n = batch_row_invariant_projections(text_model)
+        if n:
+            logger.info("Metal: batched %d row-invariant projections.", n)
         self._mla_wrappers = mla_wrappers
         return patched
 
