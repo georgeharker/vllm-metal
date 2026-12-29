@@ -151,7 +151,7 @@ QWEN4_FAMILY = StateFamilySpec(
     label="qwen4",
     # Qwen4's PLE and QSA state roll back through spec_verify_fixups.
     supports_spec_decode=True,
-    supports_prefix_caching=False,
+    supports_prefix_caching=True,
 )
 
 
