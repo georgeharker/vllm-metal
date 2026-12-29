@@ -222,6 +222,8 @@ def test_pipelined_decode_publishes_hybrid_state_before_next_offload(
         hybrid_plan=plan, dtype=mx.float32, prefix_caching=True
     )
     initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
+    # As ``register_kv_connector_caches`` does: the connector saves each step.
+    runtime._state_manager.require_step_publication()
     runtime.zero_blocks([3])
     runtime.populate_step_context(
         req_ids=["r0"],
