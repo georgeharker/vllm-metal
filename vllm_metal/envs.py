@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
+    VLLM_METAL_ASYNC_LAYER_EVAL: str = "auto"
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
@@ -228,6 +229,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sample, the pool is sized down to what is free. Set to "0" to skip the
     # touch (no sample, no sizing change).
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
+    # Evaluate each decoder layer's outputs as soon as they are built, so the
+    # CPU builds the next layer while the GPU runs the current one. "auto"
+    # (default) enables it for models of about 3 billion parameters and up,
+    # where it helps; small models lose a little to the per-layer hand-off.
+    "VLLM_METAL_ASYNC_LAYER_EVAL": _choice(
+        "VLLM_METAL_ASYNC_LAYER_EVAL", "auto", ("auto", "1", "0")
+    ),
 }
 
 
