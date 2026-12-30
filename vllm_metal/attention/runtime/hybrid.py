@@ -16,6 +16,7 @@ import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
@@ -42,6 +43,73 @@ from vllm_metal.attention.runtime.mla import log_mla_decode_path
 from vllm_metal.attention.state import AlignStateManager
 
 logger = init_logger(__name__)
+
+# Below this many parameters the per-layer hand-off costs more than the overlap
+# saves (Qwen3.5-0.8B loses about 8%); above it the overlap is a clear gain.
+_ASYNC_LAYER_EVAL_MIN_PARAMS = 3_000_000_000
+
+
+def _parameter_count(tree: object) -> int:
+    """Number of stored values in a nested parameter tree."""
+    if isinstance(tree, dict):
+        return sum(_parameter_count(value) for value in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return sum(_parameter_count(value) for value in tree)
+    return int(getattr(tree, "size", 0))
+
+
+def _async_layer_eval_enabled(text_model: Any) -> bool:
+    setting = envs.VLLM_METAL_ASYNC_LAYER_EVAL
+    if setting == "1":
+        return True
+    if setting == "0":
+        return False
+    # ``parameters()`` is a nested tree of dicts; quantized weights count by
+    # their packed size, which is good enough for a size threshold.
+    parameters = _parameter_count(text_model.parameters())
+    return parameters >= _ASYNC_LAYER_EVAL_MIN_PARAMS
+
+
+def install_async_layer_eval(text_model: Any) -> int:
+    """Evaluate each decoder layer's output as soon as it is built.
+
+    MLX evaluates lazily: a forward pass first spends CPU time building the
+    graph for every layer, then runs it on the GPU, with nothing overlapping.
+    Submitting each layer's outputs for evaluation as soon as they are built
+    lets the GPU run layer N while the CPU builds layer N+1. Results are
+    unchanged: the same kernels run in the same order. Returns how many layers
+    were changed (each keeps its class's behaviour through a subclass, so the
+    model's attributes are untouched).
+    """
+    if not isinstance(text_model, nn.Module) or not _async_layer_eval_enabled(
+        text_model
+    ):
+        return 0
+    layers = getattr(getattr(text_model, "model", None), "layers", None)
+    if not isinstance(layers, list):
+        return 0
+
+    def wrap(cls: type) -> type:
+        call = cls.__call__
+
+        def async_call(self: Any, *args: Any, **kwargs: Any):
+            out = call(self, *args, **kwargs)
+            outs = out if isinstance(out, (tuple, list)) else (out,)
+            mx.async_eval(*[o for o in outs if isinstance(o, mx.array)])
+            return out
+
+        return type(
+            cls.__name__, (cls,), {"__call__": async_call, "_metal_async_eval": True}
+        )
+
+    count = 0
+    for layer in layers:
+        cls = type(layer)
+        if getattr(cls, "_metal_async_eval", False):
+            continue
+        layer.__class__ = wrap(cls)
+        count += 1
+    return count
 
 
 def check_qsa_checkpoint_alignment(
@@ -186,6 +254,15 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         layer_plan = self._hybrid_plan.layers
         state_kinds = self._hybrid_plan.state_kinds
         mla_wrappers: list[MLAPagedAttentionWrapper] = []
+
+        # Start the GPU on each layer as soon as it is built; nothing below
+        # depends on the order in which the model's modules are prepared.
+        n_async = install_async_layer_eval(getattr(model, "language_model", model))
+        if n_async:
+            logger.info(
+                "Metal: evaluating %d decoder layers' outputs as they are built.",
+                n_async,
+            )
 
         def wrap_attention(layer_idx: int, attn: Any) -> Any:
             cache_idx = layer_plan.attention_cache_index(layer_idx)

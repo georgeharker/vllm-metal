@@ -22,6 +22,7 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_METAL_SPEC_INGEST_CHUNK` | `1024` | Maximum number of cold draft-model KV-ingest tokens processed per forward ([issue #482](https://github.com/vllm-project/vllm-metal/issues/482)). Chunking bounds each dispatch stall and the peak logits allocation; a multiple of the KV block size is recommended. Set to `0` to restore single-forward ingest; a non-integer or negative value fails the startup. |
 | `VLLM_METAL_VISIBLE_DEVICES` | — | Set automatically by the Ray executor per worker (the device-control var); not user-configurable. See [Distributed](distributed.md). |
 | `VLLM_METAL_RING_BASE_PORT` | `32323` | Base TCP port for the MLX ring data plane under pipeline parallelism, in the user-port range `[1024, 65535]`; stage *r* binds `base + r` (so the default is `32323`/`32324` for two stages). Set the **same** value on every node to move the ring off a busy port — e.g. when an `mlx.launch` job, a restart still in `TIME_WAIT`, or another PP job holds the default. See [Distributed](distributed.md#pipeline-parallelism). |
+| `VLLM_METAL_ASYNC_LAYER_EVAL` | `auto` | Submit each decoder layer's outputs for evaluation as soon as they are built, so the GPU runs one layer while the CPU builds the next. Outputs are unchanged. `auto` enables it for models of about 3 billion parameters and up, where it is a clear gain; smaller models lose a little to the per-layer hand-off. `1` and `0` force it on or off. |
 
 ## MLX Command-Buffer Defaults
 
