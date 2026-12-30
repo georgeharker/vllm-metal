@@ -279,6 +279,12 @@ def build_qwen_mtp_proposer(runner: MetalModelRunner) -> TargetDependentARPropos
     _validate_target_dims(drafter, runner)
     drafter.bind(runner.model)
     CompiledMLPBlocks.install(drafter)
+    # Both projection-batching changes are present on this branch only.
+    from vllm_metal.attention.runtime.hybrid import batch_row_invariant_projections
+    from vllm_metal.attention.runtime.qwen4_hyper import fuse_hyper_connections
+
+    fuse_hyper_connections(drafter)
+    batch_row_invariant_projections(drafter)
     model_type = getattr(draft.hf_config, "model_type", None)
     policy = getattr(runner, "_cache_policy", None)
     qsa_indexer = policy.paged_qsa_indexer if policy is not None else None
