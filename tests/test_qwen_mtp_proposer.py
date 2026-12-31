@@ -23,14 +23,18 @@ from vllm.v1.core.kv_cache_planning import (
 )
 
 from tests.stub_runner import _grouping_config, make_gdn_hybrid_plan, make_stub_runner
+from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.proposer import PendingDraftTokens, ProposeContext
 from vllm_metal.v1.spec_decode.qwen_mtp import (
+    Qwen4MTPAdapter,
     QwenMTPAdapter,
     build_qwen_mtp_proposer,
+    is_qwen_mtp,
 )
 from vllm_metal.v1.spec_decode.target_dependent_ar import TargetDependentARProposer
 
@@ -481,3 +485,53 @@ def test_rejects_mismatched_split_drafter(tmp_path, field) -> None:
         pytest.raises(ValueError, match=field),
     ):
         build_qwen_mtp_proposer(runner)
+
+
+# -- Qwen4 MTP head ------------------------------------------------------------------
+
+
+def test_qwen4_draft_type_is_served() -> None:
+    config = SimpleNamespace(
+        method="mtp",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen4_exp_mtp")
+        ),
+    )
+    assert is_qwen_mtp(config)
+
+
+def _qwen4_adapter(with_qsa: bool) -> Qwen4MTPAdapter:
+    drafter = SimpleNamespace(
+        config=SimpleNamespace(
+            text_config=SimpleNamespace(num_key_value_heads=2, head_dim=16)
+        ),
+        layers=[object(), object()],
+        args=SimpleNamespace(hc_count=2, hidden_size=8),
+    )
+    indexer = QSAIndexerGeometry(
+        n_heads=4, head_dim=32, compress_ratio=4, token_budget=64
+    )
+    return Qwen4MTPAdapter(drafter, indexer if with_qsa else None)
+
+
+def test_qwen4_pages_use_the_qsa_format_when_the_target_indexes() -> None:
+    specs = _qwen4_adapter(with_qsa=True).kv_specs(64, mx.float16)
+    assert set(specs) == {"mtp_layers.0.self_attn", "mtp_layers.1.self_attn"}
+    assert all(isinstance(spec, QSAAttentionSpec) for spec in specs.values())
+    assert all(
+        spec.compress_ratio == 4 and spec.index_head_dim == 32
+        for spec in specs.values()
+    )
+    plain = _qwen4_adapter(with_qsa=False).kv_specs(64, mx.float16)
+    assert not any(isinstance(spec, QSAAttentionSpec) for spec in plain.values())
+
+
+def test_bind_cache_accepts_a_group_the_drafter_owns() -> None:
+    proposer, _, storage = _proposer()
+    target_groups = proposer._runner._paged_scheduler_group_indices
+    owned = max(target_groups) + 1
+    with pytest.raises(NotImplementedError, match="owned by the drafter"):
+        proposer.bind_cache(storage, group_index=[owned], max_model_len=MAX_MODEL_LEN)
+    proposer._runner._drafter_scheduler_group_indices = (owned,)
+    proposer.bind_cache(storage, group_index=[owned], max_model_len=MAX_MODEL_LEN)
+    assert proposer._block_ids_index == len(target_groups)

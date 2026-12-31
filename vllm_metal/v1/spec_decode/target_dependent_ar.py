@@ -104,11 +104,17 @@ class TargetDependentARProposer:
                 f"{self._adapter.name} requires its layers to share one "
                 "scheduler KV group"
             )
-        runner_groups = self._runner._paged_scheduler_group_indices
+        # A drafter may own KV groups outside the target's attention groups
+        # (Qwen4: every hybrid group holds one layer); their block ids follow
+        # the target's, so the same block-id slot indexing applies.
+        runner_groups = self._runner._paged_scheduler_group_indices + getattr(
+            self._runner, "_drafter_scheduler_group_indices", ()
+        )
         if group_index[0] not in runner_groups:
             raise NotImplementedError(
                 f"{self._adapter.name} requires its layers in a scheduler KV "
-                f"group of the target's attention (got group {group_index[0]}, "
+                f"group of the target's attention or one owned by the drafter "
+                f"(got group {group_index[0]}, "
                 f"target groups {runner_groups})"
             )
         dtype = self._runner.kv_cache_dtype

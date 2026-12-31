@@ -270,6 +270,9 @@ class MultimodalRuntimeAdapter(Protocol):
 class ModelAdapter(Protocol):
     """Model-specific hooks used by runner and cache orchestration."""
 
+    # Set by a drafter that reads Qwen4's pre-mixer hyper-connection state.
+    capture_pre_mixer_hidden: bool
+
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
@@ -508,6 +511,9 @@ def _apply_mlx_rope_overrides(overrides: dict[str, Any], rope: dict[str, Any]) -
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
 
+    # Set by a drafter that reads Qwen4's pre-mixer hyper-connection state.
+    capture_pre_mixer_hidden: bool = False
+
     def __init__(self, hub: HubCache = DEFAULT_HUB_CACHE) -> None:
         self._hub = hub
 
@@ -603,9 +609,9 @@ class DefaultModelAdapter(ModelAdapter):
             and model_config.runner_type == "pooling"
         ):
             return "pooling_multimodal"
-        from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp
+        from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen3_5_mtp
 
-        if is_qwen_mtp(speculative_config):
+        if is_qwen3_5_mtp(speculative_config):
             if mode_env == "multimodal-native":
                 raise NotImplementedError(
                     "Qwen3.5 MTP speculative decoding is text-only on Metal "
@@ -915,12 +921,19 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 hidden_states=None,
             )
 
+        sink: list[mx.array] | None = (
+            [] if collect_hidden_states and self.capture_pre_mixer_hidden else None
+        )
         hidden_states = self._forward_target_hidden_states(
             model,
             input_ids,
             cache=cache,
+            hidden_sink=sink,
         )
-        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
+        # Qwen4 MTP drafts from the final hyper-connection state before the
+        # 4-stream mixer; logits still come from the mixed output.
+        drafter_states = sink[0] if sink else hidden_states
+        flat_hidden_states = self._flatten_target_hidden_states(drafter_states)
         # The hidden states stay row-major over ALL input rows, so the drafter's
         # `target_hidden_row` keeps indexing the packed layout.
         return TargetModelForwardOutput(
@@ -1015,6 +1028,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         input_ids: mx.array,
         *,
         cache: Any | None,
+        hidden_sink: list[mx.array] | None = None,
     ) -> mx.array:
         backbone = self._target_backbone(model)
         if backbone is None:
@@ -1028,6 +1042,10 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             make_cache = getattr(self.text_model(model), "make_cache", None)
             if make_cache is not None:
                 cache = make_cache()
+        if hidden_sink is not None:
+            return backbone(
+                input_ids, cache=cache, capture_layer_ids=[], hidden_sink=hidden_sink
+            )
         return backbone(input_ids, cache=cache)
 
     def _compute_target_logits(self, model: Any, hidden_states: mx.array) -> mx.array:

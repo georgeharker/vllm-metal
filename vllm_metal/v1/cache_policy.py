@@ -817,6 +817,10 @@ class ModelCachePolicy:
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
+            target_groups = self._runner._paged_scheduler_group_indices
+            self._runner._drafter_scheduler_group_indices = tuple(
+                group for group in dict.fromkeys(groups) if group not in target_groups
+            )
             drafter.bind_cache(
                 storage,
                 group_index=groups,

@@ -11,7 +11,6 @@ import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 
 import vllm_metal.envs as envs
-from vllm_metal.attention.spec_verify_fixups import SPEC_STATE_FAMILIES
 from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,

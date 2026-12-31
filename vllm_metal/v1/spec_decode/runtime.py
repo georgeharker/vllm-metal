@@ -11,7 +11,6 @@ import mlx.core as mx
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.attention.spec_verify_fixups import SPEC_STATE_FAMILIES
 from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS, SamplingBatch
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.qwen_mtp import is_qwen_mtp

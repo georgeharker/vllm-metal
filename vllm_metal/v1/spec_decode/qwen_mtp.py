@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.5 / Qwen3.6 / Qwen3.8 native MTP adapter (``method="mtp"``)."""
+"""Qwen3.5 / Qwen3.6 / Qwen3.8 and Qwen4 native MTP adapters (``method="mtp"``)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,11 @@ import mlx.core as mx
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+from vllm_metal.attention.caches.qsa_cache import QSAAttentionSpec, QSAIndexerCache
 from vllm_metal.attention.context import OffsetCache
+from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
+from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.hub import HubCache
@@ -36,12 +40,24 @@ def _uses_compiled(tensor: mx.array) -> bool:
     )
 
 
-def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
+# Drafter ``model_type`` values served by these adapters.
+QWEN_MTP_MODEL_TYPES = ("qwen3_5_mtp", "qwen4_exp_mtp")
+
+
+def _draft_model_type(speculative_config: SpeculativeConfig | None) -> Any:
     if getattr(speculative_config, "method", None) != "mtp":
-        return False
+        return None
     draft_model_config = getattr(speculative_config, "draft_model_config", None)
-    hf_config = getattr(draft_model_config, "hf_config", None)
-    return getattr(hf_config, "model_type", None) == "qwen3_5_mtp"
+    return getattr(getattr(draft_model_config, "hf_config", None), "model_type", None)
+
+
+def is_qwen3_5_mtp(speculative_config: SpeculativeConfig | None) -> bool:
+    """The Qwen3.5-family head, which the text-only backbone mode serves."""
+    return _draft_model_type(speculative_config) == "qwen3_5_mtp"
+
+
+def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
+    return _draft_model_type(speculative_config) in QWEN_MTP_MODEL_TYPES
 
 
 class QwenMTPAdapter:
@@ -135,6 +151,97 @@ class QwenMTPAdapter:
         mx.eval(self._greedy_eager(rows))
 
 
+class Qwen4MTPAdapter(QwenMTPAdapter):
+    """Qwen4's hyper-connection MTP head.
+
+    The head reads the target's pre-mixer hyper-connection state (``hc_count``
+    streams per token) and the layer's output is fed back as the next step's
+    input. ``forward_step`` therefore returns those streams and the greedy
+    sample applies the head's mixer before the output projection. Past the
+    dense bound the head's attention pages carry QSA index rows, so they use
+    the target's page format and attention wrapper.
+    """
+
+    name = "Qwen4 MTP"
+
+    def __init__(self, drafter: Any, qsa_indexer: QSAIndexerGeometry | None) -> None:
+        super().__init__(drafter)
+        self._streams_width = int(drafter.args.hc_count) * int(drafter.args.hidden_size)
+        self._qsa_indexer = qsa_indexer
+
+    def kv_specs(self, block_size: int, dtype: mx.Dtype) -> dict[str, KVCacheSpec]:
+        if self._qsa_indexer is None:
+            return super().kv_specs(block_size, dtype)
+        return {
+            name: QSAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=self._num_kv_heads,
+                head_size=self._head_dim,
+                dtype=MLX_TO_TORCH_DTYPE[dtype],
+                compress_ratio=self._qsa_indexer.compress_ratio,
+                index_head_dim=self._qsa_indexer.head_dim,
+            )
+            for name in self._layer_names
+        }
+
+    def bind_cache(
+        self,
+        storage: KVCacheStorage,
+        *,
+        dtype: mx.Dtype,
+        block_size: int,
+    ) -> int:
+        if self._qsa_indexer is None:
+            return super().bind_cache(storage, dtype=dtype, block_size=block_size)
+        kv_cache = MetalPagedKVCache.from_upstream(
+            storage, self._layer_names, dtype=dtype
+        )
+        index_cache = QSAIndexerCache.from_upstream(storage, self._layer_names)
+        for i, layer in enumerate(self._drafter.layers):
+            layer.self_attn = QSAPagedAttentionWrapper(
+                layer.self_attn,
+                i,
+                kv_cache,
+                index_cache,
+                self._qsa_indexer,
+                num_qsa_layers=len(self._drafter.layers),
+            )
+        return storage.specs[self._layer_names[0]].block_size
+
+    def _fuse_inputs(self, ids: mx.array, hidden: mx.array) -> mx.array:
+        # mlx-vlm's head works on [batch, tokens, width]; the proposer hands
+        # over rows, [tokens, width].
+        drafter = self._drafter
+        scale = getattr(drafter, "_input_embed_scale", 1.0)
+        if hidden.ndim == 2:
+            hidden = hidden[None]
+        return drafter.fuse_inputs(drafter._input_embed(ids) * scale, hidden)
+
+    def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array:
+        # The patched attention applies causal masking in the Metal kernel.
+        h = self._fuse_inputs(tokens, hidden)
+        ids = tokens[None] if tokens.ndim == 1 else tokens
+        for layer, layer_cache in zip(
+            self._drafter.layers, self._offset_caches, strict=True
+        ):
+            h = layer(h, ids, mask=None, cache=layer_cache, position_ids=None)
+        return h[0] if h.ndim == 3 else h
+
+    def sample_greedy(self, logits_hidden: mx.array) -> mx.array:
+        mixed = self._drafter.hyper_connection_mixer(logits_hidden)
+        return mx.argmax(self._drafter._lm_head_fn(mixed), axis=-1).astype(mx.int32)
+
+    def profile_warmup(self, tokens: mx.array, max_num_seqs: int) -> None:
+        # Warm the head's own kernels: fusion, the mixer and the output
+        # projection. The layer's paged QSA attention runs only inside a step
+        # with the target's context, whose kernels the target's warm-up covers.
+        embed = self._drafter._input_embed(tokens)
+        hidden = mx.zeros((1, embed.shape[1], self._streams_width), dtype=embed.dtype)
+        mx.eval(self._fuse_inputs(tokens, hidden))
+        rows = mx.zeros((max_num_seqs, self._streams_width), dtype=embed.dtype)
+        mx.eval(self.sample_greedy(rows))
+
+
 def _validate_target_dims(drafter: Any, runner: MetalModelRunner) -> None:
     # MLX-LM targets can lack the config that MLX-VLM checks.
     text = drafter.config.text_config
@@ -172,12 +279,19 @@ def build_qwen_mtp_proposer(runner: MetalModelRunner) -> TargetDependentARPropos
     _validate_target_dims(drafter, runner)
     drafter.bind(runner.model)
     CompiledMLPBlocks.install(drafter)
+    model_type = getattr(draft.hf_config, "model_type", None)
+    policy = getattr(runner, "_cache_policy", None)
+    qsa_indexer = policy.paged_qsa_indexer if policy is not None else None
+    if model_type == "qwen4_exp_mtp":
+        # The head reads the target's hyper-connection state before the final
+        # mixer; the model adapter hands that state to the drafter.
+        runner._model_adapter.capture_pre_mixer_hidden = True
+        adapter: QwenMTPAdapter = Qwen4MTPAdapter(drafter, qsa_indexer)
+    else:
+        adapter = QwenMTPAdapter(drafter)
     logger.info(
         "Qwen MTP drafter loaded from %s (%d layer(s))",
         draft.model,
         len(drafter.layers),
     )
-    return TargetDependentARProposer(
-        adapter=QwenMTPAdapter(drafter),
-        runner=runner,
-    )
+    return TargetDependentARProposer(adapter=adapter, runner=runner)
