@@ -53,6 +53,7 @@ from vllm.v1.worker.gpu.kv_connector import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 
 from vllm_metal import envs
+from vllm_metal.attention import spec_verify_fixups
 from vllm_metal.attention.context import (
     OffsetCache,
     clear_context,
@@ -2056,6 +2057,8 @@ class MetalModelRunner:
             for state_cache in hybrid_runtime.state_caches:
                 if state_cache.spec_verify_stash is not None:
                     apply_spec_decode_acceptance(state_cache, committed_rows)
+            # PLE / QSA state staged by the same verify forward.
+            spec_verify_fixups.apply(committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(
