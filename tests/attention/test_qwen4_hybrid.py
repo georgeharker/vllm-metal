@@ -141,7 +141,12 @@ class _PagedQwen4Steps:
         self._offsets.pop(req, None)
         self._reference_caches.pop(req, None)
 
-    def run(self, step_requests, segments, num_decode):
+    def run(
+        self,
+        step_requests: list[str],
+        segments: list[list[int]],
+        num_decode: int,
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """Run one packed step; return ``(expected, actual)`` logits per request."""
         offsets = [self._offsets.get(req, 0) for req in step_requests]
         expected = [
@@ -466,3 +471,86 @@ class TestPLEPagedWrapper:
         assert patched == 9
         for want, got in results:
             np.testing.assert_allclose(got, want, atol=2e-3)
+
+
+class TestPLEVerifyRollback:
+    """A partial accept leaves PLE state as if only the committed rows ran."""
+
+    @pytest.mark.parametrize("committed", [1, 2, 3, 4])
+    def test_partial_accept_matches_native_decode_of_committed_rows(
+        self, committed: int
+    ) -> None:
+        from vllm_metal.attention import spec_verify_fixups
+
+        layer = _tiny_ple_layer()
+        width = 64
+        prompt, span, after = [3, 7, 11, 13, 17], [19, 23, 29, 31], [37]
+        mx.random.seed(1)
+        h_prompt = mx.random.normal((1, len(prompt), width))
+        h_span = mx.random.normal((1, len(span), width))
+        h_after = mx.random.normal((1, len(after), width))
+
+        # Native: prompt, then only the committed span rows, then the next token.
+        native = ArraysCache(4)
+        layer(h_prompt, mx.array([prompt]), native, None)
+        layer(h_span[:, :committed], mx.array([span[:committed]]), native, None)
+        want = layer(h_after, mx.array([after]), native, None)
+
+        state_cache = PagedStateCache(
+            [
+                DenseStateViews([mx.zeros((1, 9, width))]),
+                DenseStateViews([mx.zeros((1, 2))]),
+            ]
+        )
+        wrapper = PLEPagedWrapper(layer, 1, 0, state_cache)
+
+        def run(
+            hidden: mx.array, ids: list[int], offset: int, *, decode: bool
+        ) -> tuple[mx.array, mx.array, mx.array]:
+            set_context(
+                PagedAttentionContext(
+                    slot_mapping=[],
+                    offsets=[offset],
+                    cu_seqlens=[0, len(ids)],
+                    state_slot_mapping=[0],
+                    num_decode_requests=1 if decode else 0,
+                )
+            )
+            try:
+                return wrapper(hidden, mx.array([ids]), None, None)
+            finally:
+                clear_context()
+
+        spec_verify_fixups.clear()
+        run(h_prompt, prompt, 0, decode=False)
+        run(h_span, span, len(prompt), decode=True)
+        spec_verify_fixups.apply([committed])
+        got = run(h_after, after, len(prompt) + committed, decode=True)
+
+        np.testing.assert_allclose(np.array(got), np.array(want), atol=1e-5)
+
+
+class TestQSACheckpointAlignment:
+    """Prefix caching restores at state-block boundaries; QSA must be closed there."""
+
+    @staticmethod
+    def _geometry(ratio: int) -> QSAIndexerGeometry:
+        from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
+
+        return QSAIndexerGeometry(
+            n_heads=4, head_dim=32, compress_ratio=ratio, token_budget=64
+        )
+
+    def test_aligned_block_sizes_pass(self):
+        from vllm_metal.attention.runtime.hybrid import check_qsa_checkpoint_alignment
+
+        for block in (1056, 528, 16):
+            check_qsa_checkpoint_alignment(block, self._geometry(4))
+
+    def test_misaligned_block_size_is_rejected(self):
+        from vllm_metal.attention.runtime.hybrid import check_qsa_checkpoint_alignment
+
+        with pytest.raises(
+            NotImplementedError, match="multiple of the QSA compression ratio"
+        ):
+            check_qsa_checkpoint_alignment(1058, self._geometry(4))

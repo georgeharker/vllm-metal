@@ -103,6 +103,31 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
+    def test_prefix_mode_without_connector_defers_until_checkpoint(self) -> None:
+        """Mid-block pending state stays pending; it lands at the block's end."""
+        cache = _make_cache()
+        manager = AlignStateManager((cache,), BLOCK, prefix_caching=True)
+
+        self._populate(manager, ["a"], [[[3]]], [(1, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert cache.has_pending_recurrent_state(0)  # no per-step pool scatter
+
+        # The next step stays inside the block: still no publication.
+        self._populate(manager, ["a"], [[[3]]], [(2, 1)])
+        assert cache.has_pending_recurrent_state(0)
+
+        # Ending on the block boundary makes a cacheable checkpoint.
+        self._populate(manager, ["a"], [[[3]]], [(3, 1)])
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 10, dtype=mx.float32)
+        )
+        manager.materialize_pending_state()
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 10)
+
     @pytest.mark.parametrize(
         ("computed", "scheduled", "checkpoint"),
         [(1, 1, False), (BLOCK - 1, 1, True), (BLOCK, 1, True), (0, BLOCK + 1, True)],
@@ -112,6 +137,8 @@ class TestAlignStateManager:
     ) -> None:
         caches = (_make_cache(), _make_cache(num_layers=1))
         manager = AlignStateManager(caches, BLOCK)
+        # A KV connector saves each step, so it keeps per-step publication.
+        manager.require_step_publication()
         ctx = self._populate(manager, ["a"], [[[3, 6]]], [(computed, scheduled)])
         slot = ctx.state_group_slot_mappings[0][0]
         for cache, value in zip(caches, (9, 10), strict=True):

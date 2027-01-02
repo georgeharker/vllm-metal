@@ -53,6 +53,7 @@ from vllm.v1.worker.gpu.kv_connector import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 
 from vllm_metal import envs
+from vllm_metal.attention import spec_verify_fixups
 from vllm_metal.attention.context import (
     OffsetCache,
     clear_context,
@@ -1016,6 +1017,10 @@ class MetalModelRunner:
         self._kv_connector_driver = _build_kv_connector_driver(
             self.vllm_config, storage.config, storage
         )
+        state_manager = getattr(runtime, "_state_manager", None)
+        if state_manager is not None:
+            # The connector saves this step's state blocks when it closes.
+            state_manager.require_step_publication()
 
     def _kv_connector(self) -> KVConnector:
         """The connector driver, in MRv2's shape; a no-op without a connector.
@@ -2056,6 +2061,8 @@ class MetalModelRunner:
             for state_cache in hybrid_runtime.state_caches:
                 if state_cache.spec_verify_stash is not None:
                     apply_spec_decode_acceptance(state_cache, committed_rows)
+            # PLE / QSA state staged by the same verify forward.
+            spec_verify_fixups.apply(committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(
